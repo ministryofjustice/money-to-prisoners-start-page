@@ -8,9 +8,23 @@
 # The tests are a separate job rather than part of the build matrix, because they
 # run against the host checkout and not the image — running them per platform
 # would just be the same suite twice.
+#
+# Besides every push, `main` is rebuilt once a month and can be rebuilt by hand, so that
+# fixes in the python base image reach start-page without a code change. A rebuild is
+# tagged `main.[sha]-rebuild-[run]`: re-pushing `main.[sha]` would change what production
+# runs the next time a pod starts, without anyone deploying it. A rebuild is only built
+# and published: it does not move `latest` and is not deployed anywhere until someone
+# deploys that version. This mirrors the generated workflow of the other apps
+# (money-to-prisoners-deploy, app/templates-apps).
 name: Build, test and push
 on:
   push:
+  schedule:
+    # monthly, so that a start-page nobody has changed still picks up base image fixes;
+    # the minute is spread across the apps' repositories
+    - cron: '59 6 3 * *'
+  # lets anyone rebuild start-page by hand from the Actions tab
+  workflow_dispatch:
 permissions:
   contents: read
   packages: write
@@ -68,6 +82,10 @@ jobs:
         run: |
           branch_lc=$(echo "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]')
           version=${branch_lc}.${GITHUB_SHA::7}
+          # a rebuild of `main` gets a tag of its own (see the note at the top)
+          if [[ "${GITHUB_EVENT_NAME}" != "push" && "${GITHUB_REF_NAME}" == "main" ]]; then
+            version=${version}-rebuild-${GITHUB_RUN_NUMBER}
+          fi
           tag=start-page.${version}
           ghcr_package=ghcr.io/${{ github.repository_owner }}/money-to-prisoners-start-page
           echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -115,6 +133,10 @@ jobs:
         run: |
           branch_lc=$(echo "${GITHUB_REF_NAME}" | tr '[:upper:]' '[:lower:]')
           version=${branch_lc}.${GITHUB_SHA::7}
+          # a rebuild of `main` gets a tag of its own (see the note at the top)
+          if [[ "${GITHUB_EVENT_NAME}" != "push" && "${GITHUB_REF_NAME}" == "main" ]]; then
+            version=${version}-rebuild-${GITHUB_RUN_NUMBER}
+          fi
           ghcr_package=ghcr.io/${{ github.repository_owner }}/money-to-prisoners-start-page
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "ghcr_package=${ghcr_package}" >> "$GITHUB_OUTPUT"
@@ -128,21 +150,35 @@ jobs:
             --tag ${GHCR_PACKAGE}:${VERSION} \
             ${GHCR_PACKAGE}:${VERSION}-amd64 \
             ${GHCR_PACKAGE}:${VERSION}-arm64
-          if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+          # `promote` ships whatever `latest` points at, so a rebuild must not move it
+          if [[ "${GITHUB_REF_NAME}" == "main" && "${GITHUB_EVENT_NAME}" == "push" ]]; then
             echo "Pointing latest at ${VERSION}"
             docker buildx imagetools create \
               --tag ${GHCR_PACKAGE}:latest \
               ${GHCR_PACKAGE}:${VERSION}
           fi
+      - name: Explain how to deploy this rebuild
+        if: ${{ github.ref_name == 'main' && github.event_name != 'push' }}
+        env:
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: |
+          {
+            echo "### Rebuilt as \`${VERSION}\`"
+            echo
+            echo "This rebuilt \`main\` from the latest base image. Nothing has been deployed."
+            echo "To use it, deploy it like any other specific version:"
+            echo "\`./manage.py app deploy [environment] start-page ${VERSION}\` in money-to-prisoners-deploy,"
+            echo "or **Deploy to prod** with this version."
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      # Deploy to test on main only.
+      # Deploy to test on a push to main only: a rebuild is deployed by hand.
       - name: Install kubectl
-        if: ${{ github.ref_name == 'main' }}
+        if: ${{ github.ref_name == 'main' && github.event_name == 'push' }}
         uses: azure/setup-kubectl@v4
         with:
           version: v1.32.9
       - name: Deploy to test
-        if: ${{ github.ref_name == 'main' }}
+        if: ${{ github.ref_name == 'main' && github.event_name == 'push' }}
         env:
           VERSION: ${{ steps.tags.outputs.version }}
           GHCR_PACKAGE: ${{ steps.tags.outputs.ghcr_package }}
